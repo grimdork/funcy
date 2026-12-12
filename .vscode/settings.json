@@ -1,5 +1,5 @@
 {
 	"go.alternateTools": {
-		"go": "~/go/bin/go1.24.13"
+		"go": "~/go/bin/go1.26.1"
 	}
 }
