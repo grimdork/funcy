@@ -2,40 +2,50 @@ package funcy
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"math/big"
 	"strings"
 )
 
-// GenerateToken creates a token for the user session.
-func GenerateToken(username string) string {
-	return Base6424(GenerateString(64) + username)
+// GenerateToken creates a cryptographically random, URL-safe session token.
+func GenerateToken(_ string) string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("funcy: crypto/rand failed: " + err.Error())
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
 const validChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!'#$%&/()=?@*^<>-.:,;|[]{}"
 
-// GenerateString of length n.
+// GenerateString returns a cryptographically random string of length n.
 func GenerateString(n int) string {
+	if n <= 0 {
+		return ""
+	}
+
 	s := make([]byte, n)
+	max := big.NewInt(int64(len(validChars)))
 	for i := range n {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(validChars))))
+		num, err := rand.Int(rand.Reader, max)
 		if err != nil {
-			return ""
+			panic("funcy: crypto/rand failed: " + err.Error())
 		}
-		c := validChars[n.Int64()]
-		s[i] = c
+		s[i] = validChars[num.Int64()]
 	}
 	return string(s)
 }
 
 const alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
-// Base6424 is used by some password hashing algorithms.
+// Base6424 encodes src using the crypt-style 64-character alphabet.
 func Base6424(src string) string {
 	if len(src) == 0 {
 		return ""
 	}
 
-	buf := strings.Builder{}
+	var buf strings.Builder
+	buf.Grow((len(src)*4 + 2) / 3)
 	for len(src) > 0 {
 		switch len(src) {
 		default:

@@ -1,17 +1,27 @@
 package funcy
 
-import (
-	"context"
+import "github.com/jackc/pgx/v5"
 
-	"github.com/jackc/pgx/v5"
-)
-
-// Query is a wrapper around the pgx.Query function.
-func (cl *Client) Query(sql string, args ...any) (pgx.Rows, error) {
-	return cl.Conn.Query(context.Background(), sql, args...)
+type errRow struct {
+	err error
 }
 
-// QueryRow is a wrapper around the pgx.QueryRow function.
+func (r errRow) Scan(...any) error {
+	return r.err
+}
+
+// Query executes a SQL query and returns the resulting rows.
+func (cl *Client) Query(sql string, args ...any) (pgx.Rows, error) {
+	if cl == nil || cl.Conn == nil {
+		return nil, ErrNoDatabase
+	}
+	return cl.Conn.Query(cl.ctx(), sql, args...)
+}
+
+// QueryRow executes a SQL query expected to return at most one row.
 func (cl *Client) QueryRow(sql string, args ...any) pgx.Row {
-	return cl.Conn.QueryRow(context.Background(), sql, args...)
+	if cl == nil || cl.Conn == nil {
+		return errRow{err: ErrNoDatabase}
+	}
+	return cl.Conn.QueryRow(cl.ctx(), sql, args...)
 }

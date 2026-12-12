@@ -1,7 +1,8 @@
 package funcy
 
 import (
-	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"os"
 
@@ -10,9 +11,6 @@ import (
 )
 
 const (
-	userSessions = "sessions"
-	adminSessons = "admin_sessions"
-
 	getPasswordSQL      = `select password from users where name = $1;`
 	getAdminPasswordSQL = `select password from users where name = $1 and admin = true;`
 	insertSessionSQL    = `insert into sessions (user_id, token, expires_at)
@@ -23,6 +21,18 @@ from users where name = $1;
 select id, $2, now() + interval '1 day'
 from users where name = $1;
 `
+	updateSessionSQL = `update sessions
+set expires_at = now() + interval '1 day'
+where user_id in (select id from users where name = $1)
+	and token = $2
+	and expires_at > now();
+`
+	updateAdminSessionSQL = `update admin_sessions
+set expires_at = now() + interval '1 day'
+where user_id in (select id from users where name = $1)
+	and token = $2
+	and expires_at > now();
+`
 	validateSessionSQL = `select 1 from sessions s
 join users u on s.user_id = u.id
 where u.name = $1 and s.token = $2 and s.expires_at > now();
@@ -31,23 +41,46 @@ where u.name = $1 and s.token = $2 and s.expires_at > now();
 join users u on s.user_id = u.id
 where u.name = $1 and u.admin = true and s.token = $2 and s.expires_at > now();
 `
-	invalidateUserSessionsSQL  = `delete from sessions where user_id = (select id from users where name = $1);`
-	invalidateAdminSessionsSQL = `delete from admin_sessions where user_id = (select id from users where name = $1);`
+	deleteSessionTokenSQL = `delete from sessions
+where user_id in (select id from users where name = $1) and token = $2;
+`
+	deleteAdminSessionTokenSQL = `delete from admin_sessions
+where user_id in (select id from users where name = $1) and token = $2;
+`
+	purgeExpiredUserSessionsSQL = `delete from sessions
+where user_id in (select id from users where name = $1) and expires_at <= now();
+`
+	purgeExpiredAdminSessionsSQL = `delete from admin_sessions
+where user_id in (select id from users where name = $1) and expires_at <= now();
+`
+	invalidateUserSessionsSQL  = `delete from sessions where user_id in (select id from users where name = $1);`
+	invalidateAdminSessionsSQL = `delete from admin_sessions where user_id in (select id from users where name = $1);`
 )
 
-// Authenticate checks the user's password and updates the session if valid, and the user is an admin.
+// dummyBcryptHash is compared when a user lookup fails to mitigate timing-based user enumeration.
+var dummyBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// Authenticate verifies the user's password and creates a new session if valid.
+// When asAdmin is true, authentication succeeds only if the user is an administrator.
 func (cl *Client) Authenticate(username, password string, asAdmin bool) bool {
-	if username == "" || password == "" {
+	if cl == nil || cl.Conn == nil || username == "" || password == "" {
 		return false
 	}
 
+	ctx := cl.ctx()
 	var hashedPassword string
 	sql := getPasswordSQL
 	if asAdmin {
 		sql = getAdminPasswordSQL
 	}
-	err := cl.Conn.QueryRow(context.Background(), sql, username).Scan(&hashedPassword)
+	err := cl.Conn.QueryRow(ctx, sql, username).Scan(&hashedPassword)
 	if err != nil {
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
 		ll.Msg("Failed to get password: %s", err.Error())
 		return false
 	}
@@ -58,24 +91,34 @@ func (cl *Client) Authenticate(username, password string, asAdmin bool) bool {
 		return false
 	}
 
-	cl.SetCookie("username", username)
 	token := GenerateToken(username)
-	cl.SetCookie("token", token)
-	sql = insertSessionSQL
+	tokenHash := hashToken(token)
+
+	purgeSQL := purgeExpiredUserSessionsSQL
+	insertSQL := insertSessionSQL
 	if asAdmin {
-		sql = insertAdminSessionSQL
+		purgeSQL = purgeExpiredAdminSessionsSQL
+		insertSQL = insertAdminSessionSQL
 	}
-	_, err = cl.Conn.Exec(context.Background(), sql, username, token)
+	_, _ = cl.Conn.Exec(ctx, purgeSQL, username)
+
+	_, err = cl.Conn.Exec(ctx, insertSQL, username, tokenHash)
 	if err != nil {
 		ll.Msg("Failed to create session: %s", err.Error())
 		return false
 	}
 
+	cl.SetCookie("username", username)
+	cl.SetCookie("token", token)
 	return true
 }
 
-// IsAuthenticated checks if the user is logged in.
+// IsAuthenticated reports whether the current request carries a valid, unexpired session.
 func (cl *Client) IsAuthenticated(asAdmin bool) bool {
+	if cl == nil || cl.Conn == nil {
+		return false
+	}
+
 	username := cl.GetCookie("username")
 	token := cl.GetCookie("token")
 	if username == "" || token == "" {
@@ -87,7 +130,7 @@ func (cl *Client) IsAuthenticated(asAdmin bool) bool {
 		sql = validateAdminSessionSQL
 	}
 	var valid int
-	err := cl.Conn.QueryRow(context.Background(), sql, username, token).Scan(&valid)
+	err := cl.Conn.QueryRow(cl.ctx(), sql, username, hashToken(token)).Scan(&valid)
 	if err != nil || valid != 1 {
 		return false
 	}
@@ -100,19 +143,20 @@ func (cl *Client) IsAuthenticated(asAdmin bool) bool {
 	return true
 }
 
-// IsAdmin checks if the user is an admin.
+// IsAdmin reports whether the current request has a valid administrator session.
 func (cl *Client) IsAdmin() bool {
-	return cl.CheckAdmin(cl.GetCookie("username"))
+	return cl.IsAuthenticated(true)
 }
 
-// CheckAdmin checks if a user is an admin.
+// CheckAdmin reports whether the named user has the admin flag set in the database.
+// It does not authenticate the current request; use IsAdmin for request authorisation.
 func (cl *Client) CheckAdmin(username string) bool {
-	if username == "" {
+	if cl == nil || cl.Conn == nil || username == "" {
 		return false
 	}
 
 	var admin bool
-	err := cl.Conn.QueryRow(context.Background(), `select admin from users where name = $1`, username).Scan(&admin)
+	err := cl.Conn.QueryRow(cl.ctx(), `select admin from users where name = $1`, username).Scan(&admin)
 	if err != nil {
 		return false
 	}
@@ -120,24 +164,36 @@ func (cl *Client) CheckAdmin(username string) bool {
 	return admin
 }
 
-// InvalidateSessions removes all sessions for a user.
+// InvalidateSessions removes all user sessions for the given username.
 func (cl *Client) InvalidateSessions(username string) {
-	_, err := cl.Conn.Exec(context.Background(), invalidateUserSessionsSQL, username)
+	if cl == nil || cl.Conn == nil || username == "" {
+		return
+	}
+
+	_, err := cl.Conn.Exec(cl.ctx(), invalidateUserSessionsSQL, username)
 	if err != nil {
 		ll.Msg("Failed to invalidate user sessions: %s", err.Error())
 	}
 }
 
-// InvalidateAdminSessions removes all admin sessions for a user.
+// InvalidateAdminSessions removes all administrator sessions for the given username.
 func (cl *Client) InvalidateAdminSessions(username string) {
-	_, err := cl.Conn.Exec(context.Background(), invalidateAdminSessionsSQL, username)
+	if cl == nil || cl.Conn == nil || username == "" {
+		return
+	}
+
+	_, err := cl.Conn.Exec(cl.ctx(), invalidateAdminSessionsSQL, username)
 	if err != nil {
 		ll.Msg("Failed to invalidate admin sessions: %s", err.Error())
 	}
 }
 
-// SetCookie in HTTP response.
+// SetCookie writes a secure, HttpOnly session cookie to the HTTP response.
 func (cl *Client) SetCookie(name, value string) {
+	if cl == nil || cl.W == nil {
+		return
+	}
+
 	http.SetCookie(cl.W, &http.Cookie{
 		Name:     name,
 		Value:    value,
@@ -150,8 +206,12 @@ func (cl *Client) SetCookie(name, value string) {
 	})
 }
 
-// ClearCookie in HTTP response.
+// ClearCookie expires the named cookie in the HTTP response.
 func (cl *Client) ClearCookie(name string) {
+	if cl == nil || cl.W == nil {
+		return
+	}
+
 	http.SetCookie(cl.W, &http.Cookie{
 		Name:     name,
 		Value:    "",
@@ -164,14 +224,33 @@ func (cl *Client) ClearCookie(name string) {
 	})
 }
 
-// ClearSession removes the session cookies of the current user.
+// ClearSession revokes the current session token in the database and clears the session cookies.
 func (cl *Client) ClearSession() {
+	if cl == nil {
+		return
+	}
+
+	if cl.Conn != nil {
+		username := cl.GetCookie("username")
+		token := cl.GetCookie("token")
+		if username != "" && token != "" {
+			ctx := cl.ctx()
+			tokenHash := hashToken(token)
+			_, _ = cl.Conn.Exec(ctx, deleteSessionTokenSQL, username, tokenHash)
+			_, _ = cl.Conn.Exec(ctx, deleteAdminSessionTokenSQL, username, tokenHash)
+		}
+	}
+
 	cl.ClearCookie("username")
 	cl.ClearCookie("token")
 }
 
-// GetCookie from HTTP request.
+// GetCookie returns the value of the named cookie from the HTTP request, or an empty string if absent.
 func (cl *Client) GetCookie(name string) string {
+	if cl == nil || cl.R == nil {
+		return ""
+	}
+
 	cookie, err := cl.R.Cookie(name)
 	if err == nil {
 		return cookie.Value
@@ -180,32 +259,51 @@ func (cl *Client) GetCookie(name string) string {
 	return ""
 }
 
-// SetHeader in HTTP response.
+// SetHeader sets an HTTP response header.
 func (cl *Client) SetHeader(name, value string) {
+	if cl == nil || cl.W == nil {
+		return
+	}
 	cl.W.Header().Set(name, value)
 }
 
-// Redirect to URL.
+// Redirect sends an HTTP redirect response to url with the given status code.
 func (cl *Client) Redirect(url string, code int) {
+	if cl == nil || cl.W == nil || cl.R == nil {
+		return
+	}
 	http.Redirect(cl.W, cl.R, url, code)
 }
 
-// UpdateSession for a user by extending the expiry.
+// UpdateSession extends the expiry of the current user session and refreshes its cookies.
 func (cl *Client) UpdateSession(username string) {
-	token := GenerateToken(username)
-	cl.SetCookie("token", token)
-	_, err := cl.Conn.Exec(context.Background(), insertSessionSQL, username, token)
-	if err != nil {
-		ll.Msg("Failed to update session: %s", err.Error())
-	}
+	cl.extendSession(username, updateSessionSQL)
 }
 
-// UpdateAdminSession by extending the expiry.
+// UpdateAdminSession extends the expiry of the current administrator session and refreshes its cookies.
 func (cl *Client) UpdateAdminSession(username string) {
-	token := GenerateToken(username)
-	cl.SetCookie("token", token)
-	_, err := cl.Conn.Exec(context.Background(), insertAdminSessionSQL, username, token)
-	if err != nil {
-		ll.Msg("Failed to update admin session: %s", err.Error())
+	cl.extendSession(username, updateAdminSessionSQL)
+}
+
+func (cl *Client) extendSession(username, sql string) {
+	if cl == nil || cl.Conn == nil || username == "" {
+		return
 	}
+
+	token := cl.GetCookie("token")
+	if token == "" {
+		return
+	}
+
+	tag, err := cl.Conn.Exec(cl.ctx(), sql, username, hashToken(token))
+	if err != nil {
+		ll.Msg("Failed to update session: %s", err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		return
+	}
+
+	cl.SetCookie("username", username)
+	cl.SetCookie("token", token)
 }

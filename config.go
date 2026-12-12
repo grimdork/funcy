@@ -1,11 +1,13 @@
 package funcy
 
-import "context"
-
 // GetConfig returns a key's value from the config table.
 func (cl *Client) GetConfig(key string) string {
+	if cl == nil || cl.Conn == nil {
+		return ""
+	}
+
 	var value string
-	err := cl.Conn.QueryRow(context.Background(), `select value from config where key = $1`, key).Scan(&value)
+	err := cl.Conn.QueryRow(cl.ctx(), `select value from config where key = $1`, key).Scan(&value)
 	if err != nil {
 		return ""
 	}
